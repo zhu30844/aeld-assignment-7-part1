@@ -10,10 +10,29 @@
 #include <netdb.h>
 #include <string.h>
 #include <signal.h>
+// freebsd version required
+#include "./queue.h"
+#include <pthread.h>
 #define PORT "9000"
 #define BUFFER_SIZE 1024
+#define PACKAGE_BUFFER_SIZE 1024
+
+struct thread_node
+{
+    pthread_t tid;
+    int cfd;
+    bool complete;
+    struct sockaddr_storage peer_addr;
+    socklen_t peer_addrlen;
+    SLIST_ENTRY(thread_node)
+    entries;
+};
 
 static volatile sig_atomic_t caught_signal = 0;
+static pthread_mutex_t file_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+SLIST_HEAD(listhead, thread_node)
+head;
 
 static void signal_handler(int signum)
 {
@@ -29,6 +48,7 @@ static void client_handler(int cfd)
 {
     char buf[BUFFER_SIZE];
     ssize_t nread;
+    size_t package_len[PACKAGE_BUFFER_SIZE];
     FILE *fp = fopen("/var/tmp/aesdsocketdata", "a+");
     if (fp == NULL)
     {
@@ -36,28 +56,57 @@ static void client_handler(int cfd)
         return;
     }
 
-    while ((nread = recv(cfd, buf, BUFFER_SIZE, 0)) > 0)
+    char *package_index[PACKAGE_BUFFER_SIZE];
+    int package_lines = 0;
+    for (; (((nread = recv(cfd, buf, BUFFER_SIZE, 0))) > 0) && (package_lines < PACKAGE_BUFFER_SIZE - 1); package_lines++)
     {
-        fwrite(buf, sizeof(char), nread, fp);
+        package_index[package_lines] = malloc(nread + 1);
+        package_len[package_lines] = nread;
+        memcpy(package_index[package_lines], buf, nread);
         if (buf[nread - 1] == '\n')
+        {
+            package_lines++;
             break;
+        }
     }
-
-    // reset file pointer to beginning
-    fseek(fp, 0, SEEK_SET);
-
-    // send buffers by buffers
-    while (fgets(buf, BUFFER_SIZE, fp) != NULL)
+    pthread_mutex_lock(&file_mutex);
+    for (int i = 0; i < package_lines; i++)
     {
-        send(cfd, buf, strlen(buf), 0);
+        fwrite(package_index[i], sizeof(char), package_len[i], fp);
     }
+    fseek(fp, 0, SEEK_SET);
+    while (fgets(buf, BUFFER_SIZE, fp) != NULL)
+        send(cfd, buf, strlen(buf), 0);
+    pthread_mutex_unlock(&file_mutex);
 
+    for (int i = 0; i < package_lines; i++)
+        free(package_index[i]);
     fclose(fp);
+}
+
+static void *client_thread(void *arg)
+{
+    char host[NI_MAXHOST], service[NI_MAXSERV];
+    struct thread_node *node = arg;
+    int s = getnameinfo((struct sockaddr *)&node->peer_addr,
+                        node->peer_addrlen, host, NI_MAXHOST,
+                        service, NI_MAXSERV, NI_NUMERICHOST | NI_NUMERICSERV);
+    if (s == 0)
+        syslog(LOG_DEBUG, "Accepted connection from %s:%s", host, service);
+
+    client_handler(node->cfd);
+    close(node->cfd);
+    node->complete = true;
+
+    if (s == 0)
+        syslog(LOG_DEBUG, "Closed connection from %s", host);
+    return NULL;
 }
 
 int main(int argc, char *argv[])
 {
     struct sigaction new_action;
+    SLIST_INIT(&head);
     memset(&new_action, 0, sizeof(new_action));
     new_action.sa_handler = signal_handler;
     sigemptyset(&new_action.sa_mask);
@@ -125,7 +174,7 @@ int main(int argc, char *argv[])
         exit(-1);
     }
 
-    if(daemonize)
+    if (daemonize)
     {
         if (daemon(0, 0) == -1)
         {
@@ -143,7 +192,7 @@ int main(int argc, char *argv[])
     // inf loop for accepting and handling connections
     while (!caught_signal)
     {
-        char host[NI_MAXHOST], service[NI_MAXSERV];
+
         peer_addrlen = sizeof(peer_addr);
 
         int cfd = accept(sfd, (struct sockaddr *)&peer_addr, &peer_addrlen);
@@ -152,25 +201,27 @@ int main(int argc, char *argv[])
             syslog(LOG_ERR, "accept failed: %s", strerror(errno));
             continue;
         }
-
-        s = getnameinfo((struct sockaddr *)&peer_addr,
-                        peer_addrlen, host, NI_MAXHOST,
-                        service, NI_MAXSERV, NI_NUMERICSERV);
-
-        if (s == 0)
+        struct thread_node *node = malloc(sizeof(*node));
+        if (node == NULL)
         {
-            syslog(LOG_DEBUG, "Accepted connection from %s:%s", host, service);
+            syslog(LOG_ERR, "malloc failed");
+            close(cfd);
+            continue;
         }
-
+        node->cfd = cfd;
+        node->complete = false;
+        node->peer_addr = peer_addr;
+        node->peer_addrlen = peer_addrlen;
+        int rc = pthread_create(&node->tid, NULL, client_thread, node);
+        if (rc != 0)
+        {
+            syslog(LOG_ERR, "pthread failed: %s", strerror(rc));
+            close(cfd);
+            free(node);
+            continue;
+        }
+        SLIST_INSERT_HEAD(&head, node, entries);
         // handle client data here
-        client_handler(cfd);
-
-        if (s == 0)
-        {
-            syslog(LOG_DEBUG, "Closed connection from %s", host);
-        }
-
-        close(cfd);
     }
 
     if (caught_signal)
