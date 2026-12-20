@@ -10,12 +10,12 @@
 #include <netdb.h>
 #include <string.h>
 #include <signal.h>
+#include <time.h>
 // freebsd version required
 #include "./queue.h"
 #include <pthread.h>
 #define PORT "9000"
 #define BUFFER_SIZE 1024
-#define PACKAGE_BUFFER_SIZE 1024
 
 struct thread_node
 {
@@ -47,41 +47,66 @@ static void signal_handler(int signum)
 static void client_handler(int cfd)
 {
     char buf[BUFFER_SIZE];
+    char *packet = NULL;
+    size_t packet_len = 0;
     ssize_t nread;
-    size_t package_len[PACKAGE_BUFFER_SIZE];
-    FILE *fp = fopen("/var/tmp/aesdsocketdata", "a+");
-    if (fp == NULL)
+
+    while (((nread = recv(cfd, buf, BUFFER_SIZE, 0))) > 0)
     {
-        syslog(LOG_ERR, "Could not open file");
+
+        char *tmp = realloc(packet, packet_len + nread);
+        if (tmp == NULL)
+        {
+            free(packet);
+            return;
+        }
+        packet = tmp;
+        memcpy(packet + packet_len, buf, nread);
+        packet_len += nread;
+        if (buf[nread - 1] == '\n')
+            break;
+    }
+
+    if (packet_len == 0 || packet[packet_len - 1] != '\n')
+    {
+        free(packet);
         return;
     }
 
-    char *package_index[PACKAGE_BUFFER_SIZE];
-    int package_lines = 0;
-    for (; (((nread = recv(cfd, buf, BUFFER_SIZE, 0))) > 0) && (package_lines < PACKAGE_BUFFER_SIZE - 1); package_lines++)
-    {
-        package_index[package_lines] = malloc(nread + 1);
-        package_len[package_lines] = nread;
-        memcpy(package_index[package_lines], buf, nread);
-        if (buf[nread - 1] == '\n')
-        {
-            package_lines++;
-            break;
-        }
-    }
     pthread_mutex_lock(&file_mutex);
-    for (int i = 0; i < package_lines; i++)
+    FILE *fp = fopen("/var/tmp/aesdsocketdata", "a+");
+    if (fp != NULL)
     {
-        fwrite(package_index[i], sizeof(char), package_len[i], fp);
+        fwrite(packet, 1, packet_len, fp);
+        fseek(fp, 0, SEEK_SET);
+        while (fgets(buf, BUFFER_SIZE, fp) != NULL)
+            if (send(cfd, buf, strlen(buf), 0) == -1)
+                break;
+        fclose(fp);
     }
-    fseek(fp, 0, SEEK_SET);
-    while (fgets(buf, BUFFER_SIZE, fp) != NULL)
-        send(cfd, buf, strlen(buf), 0);
+    else
+    {
+        syslog(LOG_ERR, "Could not open file");
+    }
     pthread_mutex_unlock(&file_mutex);
+    free(packet);
+}
 
-    for (int i = 0; i < package_lines; i++)
-        free(package_index[i]);
-    fclose(fp);
+static void timestamp_callback(union sigval sv)
+{
+    char line[128];
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    size_t len = strftime(line, sizeof(line), "timestamp:%a, %d %b %Y %T %z\n", &tm_now);
+    pthread_mutex_lock(&file_mutex);
+    FILE *fp = fopen("/var/tmp/aesdsocketdata", "a");
+    if (fp != NULL)
+    {
+        fwrite(line, 1, len, fp);
+        fclose(fp);
+    }
+    pthread_mutex_unlock(&file_mutex);
 }
 
 static void *client_thread(void *arg)
@@ -182,6 +207,28 @@ int main(int argc, char *argv[])
             exit(-1);
         }
     }
+    timer_t timerid;
+    struct sigevent sev;
+    memset(&sev, 0, sizeof(sev));
+    sev.sigev_notify = SIGEV_THREAD;
+    sev.sigev_notify_function = timestamp_callback;
+    if (timer_create(CLOCK_MONOTONIC, &sev, &timerid) == -1)
+    {
+        syslog(LOG_ERR, "timer_create failed: %s", strerror(errno));
+        exit(-1);
+    }
+
+    struct itimerspec its;
+    its.it_value.tv_sec = 10;
+    its.it_value.tv_nsec = 0;
+    its.it_interval.tv_sec = 10;
+    its.it_interval.tv_nsec = 0;
+
+    if (timer_settime(timerid, 0, &its, NULL) == -1)
+    {
+        syslog(LOG_ERR, "timer_settime failed: %s", strerror(errno));
+        exit(-1);
+    }
 
     if (listen(sfd, 5) == -1)
     {
@@ -198,7 +245,8 @@ int main(int argc, char *argv[])
         int cfd = accept(sfd, (struct sockaddr *)&peer_addr, &peer_addrlen);
         if (cfd == -1)
         {
-            syslog(LOG_ERR, "accept failed: %s", strerror(errno));
+            if (errno != EINTR)
+                syslog(LOG_ERR, "accept failed: %s", strerror(errno));
             continue;
         }
         struct thread_node *node = malloc(sizeof(*node));
@@ -212,6 +260,7 @@ int main(int argc, char *argv[])
         node->complete = false;
         node->peer_addr = peer_addr;
         node->peer_addrlen = peer_addrlen;
+
         int rc = pthread_create(&node->tid, NULL, client_thread, node);
         if (rc != 0)
         {
@@ -221,7 +270,16 @@ int main(int argc, char *argv[])
             continue;
         }
         SLIST_INSERT_HEAD(&head, node, entries);
-        // handle client data here
+        struct thread_node *n, *tmp;
+        SLIST_FOREACH_SAFE(n, &head, entries, tmp)
+        {
+            if (n->complete)
+            {
+                pthread_join(n->tid, NULL);
+                SLIST_REMOVE(&head, n, thread_node, entries);
+                free(n);
+            }
+        }
     }
 
     if (caught_signal)
@@ -231,8 +289,25 @@ int main(int argc, char *argv[])
 
     // cleanup
     close(sfd);
-    unlink("/var/tmp/aesdsocketdata");
-    closelog();
+    timer_delete(timerid);
+    struct thread_node *n;
+    SLIST_FOREACH(n, &head, entries)
+    shutdown(n->cfd, SHUT_RDWR);
 
+    while (!SLIST_EMPTY(&head))
+    {
+        n = SLIST_FIRST(&head);
+        pthread_join(n->tid, NULL);
+        SLIST_REMOVE_HEAD(&head, entries);
+        free(n);
+    }
+
+    pthread_mutex_lock(&file_mutex);
+    unlink("/var/tmp/aesdsocketdata");
+    pthread_mutex_unlock(&file_mutex);
+
+    
+    pthread_mutex_destroy(&file_mutex);
+    closelog();
     return 0;
 }
