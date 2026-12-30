@@ -30,12 +30,12 @@ struct aesd_buffer_entry *aesd_circular_buffer_find_entry_offset_for_fpos(struct
                                                                           size_t char_offset, size_t *entry_offset_byte_rtn)
 {
     bool full = buffer->full;
-    uint8_t slot = buffer->in_offs;
-    uint8_t tail = buffer->out_offs;
+    uint8_t slot = buffer->out_offs;
+    uint8_t tail = buffer->in_offs;
     struct aesd_buffer_entry *entry = buffer->entry;
     if (slot == tail && (!full))
         return NULL;
-    int sub_offset = char_offset;
+    size_t sub_offset = char_offset;
     while (true)
     {
         if (sub_offset >= entry[slot].size)
@@ -61,17 +61,21 @@ struct aesd_buffer_entry *aesd_circular_buffer_find_entry_offset_for_fpos(struct
  * Any necessary locking must be handled by the caller
  * Any memory referenced in @param add_entry must be allocated by and/or must have a lifetime managed by the caller.
  */
-void aesd_circular_buffer_add_entry(struct aesd_circular_buffer *buffer, const struct aesd_buffer_entry *add_entry)
+const char * aesd_circular_buffer_add_entry(struct aesd_circular_buffer *buffer, const struct aesd_buffer_entry *add_entry)
 {
     uint8_t out_offs = buffer->out_offs;
     uint8_t in_offs = buffer->in_offs;
-    if (out_offs == in_offs)
+    const char * to_free = NULL;
+    if (buffer->full)
     {
-        buffer->full = true;
-        buffer->in_offs = (in_offs + 1) % (AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED);
+        buffer->out_offs = (out_offs + 1) % (AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED);
+        to_free = buffer->entry[in_offs].buffptr;
     }
-    buffer->out_offs = (out_offs + 1) % (AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED);
-    buffer->entry[out_offs] = *add_entry;
+    buffer->entry[in_offs] = *add_entry;
+    buffer->in_offs = (in_offs + 1) % (AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED);
+    if (buffer->out_offs == buffer->in_offs)
+        buffer->full = true;
+    return to_free;
 }
 
 /**
