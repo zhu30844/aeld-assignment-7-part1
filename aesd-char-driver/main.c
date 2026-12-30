@@ -12,6 +12,8 @@
  */
 
 #include <linux/module.h>
+#include <linux/slab.h>
+#include <linux/mutex.h>
 #include <linux/init.h>
 #include <linux/printk.h>
 #include <linux/types.h>
@@ -39,7 +41,7 @@ static void free_buffer(struct aesd_circular_buffer *buffer)
     }
 }
 
-int aesd_open(struct inode *inode, struct file *filp)
+static int aesd_open(struct inode *inode, struct file *filp)
 {
     PDEBUG("open");
     /**
@@ -48,7 +50,7 @@ int aesd_open(struct inode *inode, struct file *filp)
     return 0;
 }
 
-int aesd_release(struct inode *inode, struct file *filp)
+static int aesd_release(struct inode *inode, struct file *filp)
 {
     PDEBUG("release");
     /**
@@ -57,7 +59,7 @@ int aesd_release(struct inode *inode, struct file *filp)
     return 0;
 }
 
-ssize_t aesd_read(struct file *filp, char __user *buf, size_t count,
+static ssize_t aesd_read(struct file *filp, char __user *buf, size_t count,
                   loff_t *f_pos)
 {
     ssize_t retval = 0;
@@ -68,7 +70,7 @@ ssize_t aesd_read(struct file *filp, char __user *buf, size_t count,
     return retval;
 }
 
-ssize_t aesd_write(struct file *filp, const char __user *buf, size_t count,
+static ssize_t aesd_write(struct file *filp, const char __user *buf, size_t count,
                    loff_t *f_pos)
 {
     ssize_t retval = -ENOMEM;
@@ -101,7 +103,7 @@ static int aesd_setup_cdev(struct aesd_dev *dev)
     return err;
 }
 
-int aesd_init_module(void)
+static int aesd_init_module(void)
 {
     dev_t dev = 0;
     int result;
@@ -131,7 +133,7 @@ int aesd_init_module(void)
     return result;
 }
 
-void aesd_cleanup_module(void)
+static void aesd_cleanup_module(void)
 {
     dev_t devno = MKDEV(aesd_major, aesd_minor);
 
@@ -146,6 +148,7 @@ void aesd_cleanup_module(void)
     free_buffer(&aesd_device.buffer);
 
     unregister_chrdev_region(devno, 1);
+    PDEBUG("Removed aesd driver\n");
 }
 
 module_init(aesd_init_module);
