@@ -47,6 +47,9 @@ static int aesd_open(struct inode *inode, struct file *filp)
     /**
      * TODO: handle open
      */
+    struct aesd_dev *dev;
+    dev = container_of(inode->i_cdev,struct aesd_dev, cdev);
+    filp->private_data = dev;
     return 0;
 }
 
@@ -67,6 +70,7 @@ static ssize_t aesd_read(struct file *filp, char __user *buf, size_t count,
     /**
      * TODO: handle read
      */
+    
     return retval;
 }
 
