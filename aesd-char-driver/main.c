@@ -31,7 +31,7 @@ struct aesd_dev aesd_device;
 
 static void free_buffer(struct aesd_circular_buffer *buffer)
 {
-    if(!buffer)
+    if (!buffer)
         return;
     uint8_t index;
     struct aesd_buffer_entry *entry;
@@ -48,7 +48,7 @@ static int aesd_open(struct inode *inode, struct file *filp)
      * TODO: handle open
      */
     struct aesd_dev *dev;
-    dev = container_of(inode->i_cdev,struct aesd_dev, cdev);
+    dev = container_of(inode->i_cdev, struct aesd_dev, cdev);
     filp->private_data = dev;
     return 0;
 }
@@ -63,25 +63,54 @@ static int aesd_release(struct inode *inode, struct file *filp)
 }
 
 static ssize_t aesd_read(struct file *filp, char __user *buf, size_t count,
-                  loff_t *f_pos)
+                         loff_t *f_pos)
 {
     ssize_t retval = 0;
+    int ret = 0;
     PDEBUG("read %zu bytes with offset %lld", count, *f_pos);
     /**
      * TODO: handle read
      */
-    
+    struct aesd_dev *dev = filp->private_data;
+    char *buffer = dev->char_buffer;
+    if (mutex_lock_interruptible(&dev->lock))
+        return -ERESTARTSYS;
+    ret = copy_to_user(buf, buffer, count%128);
+    if (ret == 0)
+    {
+        printk("Read data\n");
+    }
+    else
+    {
+        printk("Read failure!\n");
+    }
+    mutex_unlock(&dev->lock);
     return retval;
 }
 
 static ssize_t aesd_write(struct file *filp, const char __user *buf, size_t count,
-                   loff_t *f_pos)
+                          loff_t *f_pos)
 {
     ssize_t retval = -ENOMEM;
+    int ret = 0;
     PDEBUG("write %zu bytes with offset %lld", count, *f_pos);
     /**
      * TODO: handle write
      */
+    struct aesd_dev *dev = filp->private_data;
+    char *buffer = dev->char_buffer;
+    if (mutex_lock_interruptible(&dev->lock))
+        return -ERESTARTSYS;
+    ret = copy_from_user(buffer, buf, count);
+    if (ret == 0)
+    {
+        printk("write data: %s\n", buffer);
+    }
+    else
+    {
+        printk("Write failure!\n");
+    }
+    mutex_unlock(&dev->lock);
     return retval;
 }
 struct file_operations aesd_fops = {
@@ -146,7 +175,7 @@ static void aesd_cleanup_module(void)
     /**
      * TODO: cleanup AESD specific poritions here as necessary
      */
-    // 
+    //
     mutex_destroy(&aesd_device.lock);
 
     free_buffer(&aesd_device.buffer);
